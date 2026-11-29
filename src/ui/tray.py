@@ -3,9 +3,10 @@ import threading
 import tkinter as tk
 from tkinter import colorchooser
 import pystray
-from PIL import Image, ImageDraw
 from src import state
 from src.config import config, save_config, SOLID_COLOR_PRESETS
+from src.ui.catalog import clean_name
+from src.ui.win32_theme import create_app_icon_image, enable_dark_menus
 from src.utils.logger import log
 from src.utils.solid_color import apply_solid_background
 
@@ -15,14 +16,7 @@ _is_picker_open = False
 
 def create_tray_icon_image():
     """Generates a procedural icon for the system tray."""
-    size = 64
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    # Circle background
-    d.ellipse([2, 2, 62, 62], fill=(30, 30, 40), outline=(120, 80, 200), width=3)
-    # Play triangle
-    d.polygon([(22, 18), (22, 46), (48, 32)], fill=(180, 120, 255))
-    return img
+    return create_app_icon_image(64)
 
 def set_mode(mode: str):
     """Updates the rotation mode and dynamically adjusts the active limit without skipping."""
@@ -295,12 +289,12 @@ def build_menu():
 
     desktop_bg_items = [
         pystray.MenuItem(
-            "🖼  Sincronizar com Wallpaper (Recomendado)",
+            "Sincronizar com Wallpaper (Recomendado)",
             lambda: set_desktop_background_mode("sync_wallpaper"),
             checked=lambda item: config.get("desktop_background_mode", "sync_wallpaper") == "sync_wallpaper",
         ),
         pystray.MenuItem(
-            "⬛  Cor Sólida",
+            "Cor Sólida",
             pystray.Menu(*solid_color_submenu),
         ),
         pystray.Menu.SEPARATOR,
@@ -311,12 +305,21 @@ def build_menu():
         ),
     ]
 
-    pause_label = "▶  Retomar Troca" if state.is_paused else "⏸  Pausar Troca"
+    pause_label = "Retomar Troca" if state.is_paused else "Pausar Troca"
     has_history = len(state.history) > 0
     can_go_back = has_history or config.get("rotation_order", "shuffle") == "sequential"
 
-    return pystray.Menu(
-        pystray.MenuItem("📋  Gerenciar Playlist", open_manager, default=True),
+    top_items = []
+    if state.current_video:
+        now_playing = clean_name(state.current_video)
+        if len(now_playing) > 36:
+            now_playing = now_playing[:35].rstrip() + "…"
+        top_items.append(
+            pystray.MenuItem(f"Tocando: {now_playing}", lambda: None, enabled=False)
+        )
+
+    top_items.extend([
+        pystray.MenuItem("Gerenciar Playlist", open_manager, default=True),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Sublista Ativa", pystray.Menu(*playlist_items)),
         pystray.MenuItem("Tempo de Troca", pystray.Menu(
@@ -341,11 +344,13 @@ def build_menu():
         ),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem(pause_label, toggle_pause),
-        pystray.MenuItem("⏮  Voltar Anterior (Win+Alt+PgUp)", play_previous, enabled=can_go_back),
-        pystray.MenuItem("⏭  Próximo Agora (Win+Alt+PgDn)", skip_next),
+        pystray.MenuItem("Voltar Anterior (Win+Alt+PgUp)", play_previous, enabled=can_go_back),
+        pystray.MenuItem("Próximo Agora (Win+Alt+PgDn)", skip_next),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Sair", quit_app),
-    )
+    ])
+
+    return pystray.Menu(*top_items)
 
 def update_menu():
     """Refreshes the tray icon menu and dynamic tooltip to reflect state changes."""
@@ -378,6 +383,7 @@ def update_menu():
 def start_tray():
     """Initializes and runs the system tray icon."""
     global tray_icon
+    enable_dark_menus()
     tray_icon = pystray.Icon(
         "wallpaper_playlist", 
         create_tray_icon_image(),
