@@ -75,7 +75,7 @@ def prompt_dialog(
     )
     entry_wrap.pack(fill="x", pady=(0, 18))
 
-    entry_var = tk.StringVar(value=initial_value)
+    entry_var = tk.StringVar(master=dialog, value=initial_value)
     entry = tk.Entry(
         entry_wrap,
         textvariable=entry_var,

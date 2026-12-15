@@ -1,6 +1,7 @@
 import os
 import tkinter as tk
 from tkinter import ttk
+import traceback
 from PIL import ImageTk
 
 from src import state
@@ -15,6 +16,7 @@ from src.ui.catalog import (
 )
 from src.ui.dialogs import prompt_dialog, confirm_dialog, info_dialog
 from src.ui.theme import COLORS, configure_ttk_theme
+from src.ui.tk_runtime import dispatch_on_ui_thread
 from src.ui.win32_theme import apply_dark_titlebar, apply_window_icon
 from src.utils.cache import scan_orphans, cleanup_orphans
 from src.utils.logger import log
@@ -35,7 +37,29 @@ SPINNER_INTERVAL_MS = 120
 THUMB_POLL_INTERVAL_MS = 400
 SEARCH_DEBOUNCE_MS = 140
 
-_active_root: tk.Tk | None = None
+_active_window: tk.Toplevel | None = None
+
+
+def _focus_window(win: tk.Toplevel | tk.Tk) -> None:
+    """Restores and reliably brings a Tk window to the foreground on Windows."""
+    win.deiconify()
+    try:
+        if win.state() == "iconic":
+            win.state("normal")
+    except tk.TclError:
+        pass
+    win.lift()
+    win.attributes("-topmost", True)
+    win.focus_force()
+
+    def _clear_topmost() -> None:
+        try:
+            if win.winfo_exists():
+                win.attributes("-topmost", False)
+        except tk.TclError:
+            pass
+
+    win.after(200, _clear_topmost)
 
 
 def compute_grid_columns(viewport_width: int, card_slot_width: int = CARD_SLOT_WIDTH) -> int:
@@ -84,19 +108,64 @@ def _bind_hover(widget: tk.Widget, normal_bg: str, hover_bg: str) -> None:
 
 
 def open_playlist_manager():
-    """Opens the Tkinter-based playlist management window, or brings it to the front if already open."""
-    global _active_root
-    if state.is_window_open and _active_root is not None:
+    """
+    Requests opening the Tkinter-based playlist management window (or bringing it
+    to the front if already open) on the dedicated Tkinter UI thread.
+    Safe to call from any thread.
+    """
+    if not dispatch_on_ui_thread(_open_or_focus_manager):
+        log("ERROR: Could not dispatch Playlist Manager to Tkinter UI thread.")
+
+
+def _open_or_focus_manager(master: tk.Tk) -> None:
+    """Creates or focuses the playlist manager Toplevel window on the UI thread."""
+    global _active_window
+    if _active_window is not None:
         try:
-            if _active_root.winfo_exists():
-                _active_root.deiconify()
-                _active_root.lift()
-                _active_root.focus_force()
+            if _active_window.winfo_exists():
+                _focus_window(_active_window)
                 return
+        except tk.TclError:
+            pass
+        _active_window = None
+        state.is_window_open = False
+
+    state.is_window_open = True
+    root: tk.Toplevel | None = None
+    try:
+        root = _build_manager_window(master)
+        _active_window = root
+    except Exception as exc:
+        log(f"ERROR opening Playlist Manager: {exc}\n{traceback.format_exc()}")
+        state.is_window_open = False
+        _active_window = None
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+
+def _build_manager_window(master: tk.Tk) -> tk.Toplevel:
+    """Creates the Toplevel window and populates it, destroying it cleanly on any build error."""
+    root = tk.Toplevel(master)
+    try:
+        _populate_manager_window(root)
+        return root
+    except Exception:
+        try:
+            root.unbind_all("<MouseWheel>")
         except Exception:
             pass
-    state.is_window_open = True
+        try:
+            root.destroy()
+        except Exception:
+            pass
+        raise
 
+
+def _populate_manager_window(root: tk.Toplevel) -> None:
+    """Populates the playlist management Toplevel window on the UI thread."""
     file_timestamps = scan_wallpapers(WALLPAPER_DIR)
     all_files = list(file_timestamps.keys())
 
@@ -136,9 +205,41 @@ def open_playlist_manager():
     thumb_poll_timer_id: str | None = None
     resize_timer_id: str | None = None
     search_debounce_id: str | None = None
+    initial_render_id: str | None = None
 
-    root = tk.Tk()
-    _active_root = root
+    def _cancel_timer(timer_id: str | None) -> None:
+        if timer_id is not None:
+            try:
+                root.after_cancel(timer_id)
+            except Exception:
+                pass
+
+    def on_close():
+        global _active_window
+        _cancel_timer(initial_render_id)
+        _cancel_timer(spinner_timer_id)
+        _cancel_timer(thumb_poll_timer_id)
+        _cancel_timer(resize_timer_id)
+        _cancel_timer(search_debounce_id)
+        try:
+            root.unbind_all("<MouseWheel>")
+        except Exception:
+            pass
+        rendered_thumb_cache.clear()
+        spinner_tk_cache.clear()
+        checks.clear()
+        cards_map.clear()
+        image_labels.clear()
+        card_widgets.clear()
+        pending_thumbs.clear()
+        state.is_window_open = False
+        if _active_window is root:
+            _active_window = None
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
     root.title("Gerenciador de Playlist de Wallpapers")
     root.geometry("860x720")
     root.minsize(MANAGER_MIN_WIDTH, MANAGER_MIN_HEIGHT)
@@ -150,45 +251,22 @@ def open_playlist_manager():
     apply_dark_titlebar(root)
 
     # Bring to front initially
-    root.lift()
-    root.attributes("-topmost", True)
-    root.after(200, lambda: root.attributes("-topmost", False) if root.winfo_exists() else None)
-
-    def _cancel_timer(timer_id: str | None) -> None:
-        if timer_id is not None:
-            try:
-                root.after_cancel(timer_id)
-            except Exception:
-                pass
-
-    def on_close():
-        global _active_root
-        _cancel_timer(spinner_timer_id)
-        _cancel_timer(thumb_poll_timer_id)
-        _cancel_timer(resize_timer_id)
-        _cancel_timer(search_debounce_id)
-        try:
-            root.unbind_all("<MouseWheel>")
-        except Exception:
-            pass
-        state.is_window_open = False
-        _active_root = None
-        root.destroy()
+    _focus_window(root)
 
     root.protocol("WM_DELETE_WINDOW", on_close)
 
     for name in all_files:
-        checks[name] = tk.BooleanVar(value=(not saved_active or name in saved_active))
+        checks[name] = tk.BooleanVar(master=root, value=(not saved_active or name in saved_active))
 
     # --- Search, Filter & Non-Persistent Sort ---
-    filter_var = tk.StringVar(value="all")
-    search_var = tk.StringVar(value=SEARCH_PLACEHOLDER)
+    filter_var = tk.StringVar(master=root, value="all")
+    search_var = tk.StringVar(master=root, value=SEARCH_PLACEHOLDER)
     search_placeholder_active = True
     last_applied_search_term = ""
 
     sort_label_to_key = {label: key for key, label in SORT_OPTIONS}
     sort_labels = [label for _, label in SORT_OPTIONS]
-    sort_label_var = tk.StringVar(value=sort_labels[0])  # Always defaults to "Mais recentes"
+    sort_label_var = tk.StringVar(master=root, value=sort_labels[0])  # Always defaults to "Mais recentes"
 
     def get_current_sort_mode() -> str:
         return sort_label_to_key.get(sort_label_var.get(), "newest")
@@ -253,7 +331,7 @@ def open_playlist_manager():
         font=("Segoe UI", 14, "bold"),
     ).pack(side="left", padx=(0, 10))
 
-    counter_var = tk.StringVar()
+    counter_var = tk.StringVar(master=root)
     tk.Label(
         title_group,
         textvariable=counter_var,
@@ -319,7 +397,7 @@ def open_playlist_manager():
         refreshed_existing: set[str] = set()
         for n in all_files:
             if n not in checks:
-                checks[n] = tk.BooleanVar(value=True)
+                checks[n] = tk.BooleanVar(master=root, value=True)
             disk_thumb = has_thumbnail_on_disk(n)
             if disk_thumb is not None:
                 refreshed_existing.add(n)
@@ -373,7 +451,7 @@ def open_playlist_manager():
     ).pack(side="left", padx=(0, 8))
 
     playlist_names = ["Todos os Wallpapers"] + list(config.get("playlists", {}).keys())
-    playlist_var = tk.StringVar(value=current_pl_ui)
+    playlist_var = tk.StringVar(master=root, value=current_pl_ui)
 
     cb = ttk.Combobox(
         playlist_frame,
@@ -1038,8 +1116,15 @@ def open_playlist_manager():
 
     search_var.trace_add("write", on_search_var_change)
 
-    # Initial render at top (sorted by newest added first)
-    create_cards(get_filtered_list(), force=True)
+    # Defer initial card grid population slightly so the window paints immediately
+    def _initial_render():
+        nonlocal initial_render_id
+        initial_render_id = None
+        if not root.winfo_exists():
+            return
+        create_cards(get_filtered_list(), force=True)
+
+    initial_render_id = root.after(10, _initial_render)
 
     def animate_spinners():
         nonlocal spinner_frame_idx, spinner_timer_id
@@ -1175,5 +1260,3 @@ def open_playlist_manager():
     )
     btn_save.pack(side="right")
     _bind_hover(btn_save, COLORS["mauve"], COLORS["mauve2"])
-
-    root.mainloop()

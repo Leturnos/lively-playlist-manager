@@ -6,6 +6,7 @@ import pystray
 from src import state
 from src.config import config, save_config, SOLID_COLOR_PRESETS
 from src.ui.catalog import clean_name
+from src.ui.tk_runtime import dispatch_on_ui_thread, shutdown_tk_runtime
 from src.ui.win32_theme import create_app_icon_image, enable_dark_menus
 from src.utils.logger import log
 from src.utils.solid_color import apply_solid_background
@@ -104,38 +105,44 @@ def set_solid_color(hex_val: str):
     update_menu()
 
 def pick_custom_solid_color():
-    """Opens a native color chooser dialog in a background thread to pick a custom hex color."""
+    """Opens a native color chooser dialog on the dedicated Tkinter UI thread."""
     global _is_picker_open
     with _picker_lock:
         if _is_picker_open:
             return
         _is_picker_open = True
 
-    def _picker_worker():
+    def _picker_task(master: tk.Tk):
         global _is_picker_open
-        picker_root = None
+        picker_parent: tk.Toplevel | None = None
         try:
-            picker_root = tk.Tk()
-            picker_root.withdraw()
-            picker_root.attributes("-topmost", True)
+            picker_parent = tk.Toplevel(master)
+            picker_parent.withdraw()
+            picker_parent.attributes("-topmost", True)
 
             initial = config.get("solid_background_color", "#18181b")
-            color = colorchooser.askcolor(color=initial, title="Escolher Cor de Fundo Sólida", parent=picker_root)
+            color = colorchooser.askcolor(
+                color=initial,
+                title="Escolher Cor de Fundo Sólida",
+                parent=picker_parent,
+            )
 
             if color and color[1]:
                 set_solid_color(color[1].lower())
         except Exception as e:
             log(f"Error in custom color picker: {e}")
         finally:
-            if picker_root is not None:
+            if picker_parent is not None:
                 try:
-                    picker_root.destroy()
+                    picker_parent.destroy()
                 except Exception:
                     pass
             with _picker_lock:
                 _is_picker_open = False
 
-    threading.Thread(target=_picker_worker, daemon=True, name="CustomColorPickerWorker").start()
+    if not dispatch_on_ui_thread(_picker_task):
+        with _picker_lock:
+            _is_picker_open = False
 
 def toggle_sync_lockscreen():
     """Toggles the lockscreen synchronization feature.
@@ -194,6 +201,7 @@ def toggle_sync_lockscreen():
 def quit_app():
     """Signals all threads to stop and shuts down the tray icon."""
     state.stop_event.set()
+    shutdown_tk_runtime()
     if state.hotkey_thread_id:
         try:
             import ctypes
@@ -204,9 +212,9 @@ def quit_app():
         tray_icon.stop()
 
 def open_manager():
-    """Opens the Tkinter Playlist Manager window in a separate thread."""
+    """Opens the Tkinter Playlist Manager window on the dedicated UI thread."""
     from .manager import open_playlist_manager
-    threading.Thread(target=open_playlist_manager, daemon=True).start()
+    open_playlist_manager()
 
 def build_menu():
     """Constructs the system tray context menu."""
